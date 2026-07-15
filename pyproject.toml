@@ -1,0 +1,41 @@
+# Packaging metadata added by the AstrocyteAI fork so this repo is
+# pip/uv-installable as the `benchmarks` import package. Upstream
+# (mem0ai/memory-benchmarks) ships no packaging metadata — it's a
+# clone-and-run research harness. Astrocyte's bench harness monkey-
+# patches `benchmarks.longmemeval` / `benchmarks.locomo` at import
+# time, so we consume it as an installed dependency instead of via a
+# hardcoded sys.path (see astrocyte-py Makefile `bench-runner-deps`
+# and docs/_design/m52-litellm-secrets-strategy.md sibling M53 note).
+#
+# Distribution name is `memory-benchmarks`; import name is `benchmarks`
+# (distribution != import name is normal, cf. PyYAML -> yaml).
+#
+# Only the `benchmarks` Python package is packaged — the repo's Next.js
+# results-viewer frontend (package.json, src/, next.config.ts) is
+# excluded by the package-discovery include filter below.
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "memory-benchmarks"
+version = "0.0.0"
+description = "mem0ai/memory-benchmarks vendored for the Astrocyte bench harness (AstrocyteAI fork + packaging metadata)."
+requires-python = ">=3.11"
+# Deps mirror the upstream requirements.txt but with floor-only ranges
+# (no exact pins) so this package composes cleanly with the Astrocyte
+# bench environment's own resolution.
+dependencies = [
+    "aiohttp>=3.9.0",
+    "aiolimiter>=1.1.0",
+    "anthropic>=0.40.0",
+    "openai>=1.50.0",
+    "pydantic>=2.0.0",
+    "python-dotenv>=1.0.1",
+    "requests>=2.31.0",
+    "tqdm>=4.66.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["benchmarks*"]
