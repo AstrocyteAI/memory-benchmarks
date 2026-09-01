@@ -949,7 +949,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--provider", default="openai",
-        help="LLM provider (openai, anthropic, azure)",
+        help="LLM provider (openai, anthropic, azure, claude-cli)",
     )
     parser.add_argument(
         "--judge-provider", default=None,

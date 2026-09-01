@@ -6,6 +6,10 @@ Pluggable async LLM client supporting multiple providers:
 - OpenAI (default)
 - Anthropic
 - Azure OpenAI
+- Claude Code CLI (``claude-cli``) — subprocess calls to the local ``claude``
+  binary in print mode. Uses the CLI's logged-in subscription auth; no
+  ANTHROPIC_API_KEY required (and any key in the environment is deliberately
+  NOT passed to the subprocess, so calls bill the subscription, not the key).
 
 Provides text generation and structured output (JSON/Pydantic).
 Includes retry logic and rate limiting.
@@ -35,7 +39,7 @@ class LLMClient:
 
     Args:
         model: Model identifier (e.g., "gpt-4o", "claude-sonnet-4-20250514").
-        provider: One of "openai", "anthropic", "azure".
+        provider: One of "openai", "anthropic", "azure", "claude-cli".
         api_key: API key. Falls back to provider-specific env vars.
         base_url: Custom base URL (OpenAI-compatible providers).
         max_retries: Maximum retry attempts per call.
@@ -65,6 +69,8 @@ class LLMClient:
             self._init_anthropic(api_key)
         elif self.provider == "azure":
             self._init_azure(api_key, timeout, **kwargs)
+        elif self.provider in ("claude-cli", "claude_cli"):
+            self._init_claude_cli()
         else:
             self._init_openai(api_key, base_url, timeout, **kwargs)
 
@@ -129,6 +135,146 @@ class LLMClient:
             api_key=api_key or os.getenv("ANTHROPIC_API_KEY"),
         )
 
+    def _init_claude_cli(self) -> None:
+        """Claude Code CLI provider — no API client, no API key.
+
+        Resolves the ``claude`` binary (override with ``CLAUDE_CLI_BIN``),
+        creates a private empty working directory so print-mode runs don't
+        pick up any project's CLAUDE.md context, and bounds concurrent
+        subprocesses (``CLAUDE_CLI_MAX_CONCURRENCY``, default 4 — each call
+        spawns a full CLI process, so unbounded fan-out would thrash).
+
+        Caveats vs the API providers (documented, accepted):
+        - ``temperature`` and ``max_tokens`` are NOT supported by the CLI
+          and are ignored. Judge runs therefore aren't temperature-pinned;
+          treat claude-cli cycles as a separate ablation track, never as a
+          continuation of the gpt-4o-mini trend line.
+        - Each call has ~1-3s process-startup overhead on top of inference.
+        """
+        import shutil
+        import tempfile
+
+        binary = os.getenv("CLAUDE_CLI_BIN") or shutil.which("claude")
+        if not binary:
+            raise RuntimeError(
+                "provider='claude-cli' requires the Claude Code CLI on PATH "
+                "(or CLAUDE_CLI_BIN=/path/to/claude). Install: "
+                "https://docs.anthropic.com/en/docs/claude-code"
+            )
+        self._claude_cli_bin = binary
+        self._claude_cli_cwd = tempfile.mkdtemp(prefix="llmclient-claude-cli-")
+        max_conc = int(os.getenv("CLAUDE_CLI_MAX_CONCURRENCY", "4"))
+        self._claude_cli_sem = asyncio.Semaphore(max(1, max_conc))
+
+    async def _claude_cli_invoke(self, system: str, user: str) -> str:
+        """One ``claude -p`` call. Prompt on stdin (argv limits at 8K-token
+        contexts), text output, single turn. ANTHROPIC_API_KEY is stripped
+        from the child env so the call uses the CLI's subscription login."""
+        prompt = f"{system}\n\n---\n\n{user}" if system else user
+        env = {k: v for k, v in os.environ.items() if k != "ANTHROPIC_API_KEY"}
+
+        async with self._claude_cli_sem:
+            proc = await asyncio.create_subprocess_exec(
+                self._claude_cli_bin,
+                "-p",
+                "--model", self.model,
+                "--output-format", "text",
+                "--max-turns", "1",
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                cwd=self._claude_cli_cwd,
+                env=env,
+            )
+            try:
+                stdout, stderr = await asyncio.wait_for(
+                    proc.communicate(prompt.encode("utf-8")),
+                    timeout=self.timeout,
+                )
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.wait()
+                raise
+
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"claude CLI exited {proc.returncode}: "
+                f"{stderr.decode('utf-8', 'replace').strip()[:500]}"
+            )
+        return stdout.decode("utf-8", "replace").strip()
+
+    async def _generate_claude_cli(
+        self, system: str, user: str, temperature: float, max_tokens: int
+    ) -> str:
+        # temperature / max_tokens intentionally unused — see _init_claude_cli.
+        for attempt in range(self.max_retries):
+            try:
+                async with self.limiter:
+                    return await self._claude_cli_invoke(system, user)
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "claude-cli generation attempt %d/%d timed out",
+                    attempt + 1, self.max_retries,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "claude-cli generation attempt %d/%d failed: %s",
+                    attempt + 1, self.max_retries, exc,
+                )
+            if attempt < self.max_retries - 1:
+                await asyncio.sleep(2 * (attempt + 1))
+        return ""
+
+    async def _generate_structured_claude_cli(
+        self,
+        system: str,
+        user: str,
+        response_format: type[T] | None,
+        temperature: float,
+        max_tokens: int,
+    ) -> Any:
+        # Same JSON-instruction pattern as the Anthropic API path.
+        json_system = system
+        if "json" not in system.lower():
+            json_system = (
+                f"{system}\n\nIMPORTANT: You must respond with valid JSON only. "
+                "No other text."
+            )
+
+        for attempt in range(self.max_retries):
+            try:
+                async with self.limiter:
+                    raw = await self._claude_cli_invoke(json_system, user)
+
+                json_match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", raw, re.DOTALL)
+                if json_match:
+                    raw = json_match.group(1)
+
+                parsed = json.loads(raw)
+                if response_format is not None:
+                    return response_format(**parsed)
+                return parsed
+
+            except (json.JSONDecodeError, ValueError) as exc:
+                logger.warning(
+                    "claude-cli structured parse error attempt %d/%d: %s",
+                    attempt + 1, self.max_retries, exc,
+                )
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "claude-cli structured attempt %d/%d timed out",
+                    attempt + 1, self.max_retries,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "claude-cli structured attempt %d/%d failed: %s",
+                    attempt + 1, self.max_retries, exc,
+                )
+            if attempt < self.max_retries - 1:
+                await asyncio.sleep(2 * (attempt + 1))
+
+        return {} if response_format is None else None
+
     # -------------------------------------------------------------------------
     # Text generation
     # -------------------------------------------------------------------------
@@ -153,6 +299,8 @@ class LLMClient:
         """
         if self.provider == "anthropic":
             return await self._generate_anthropic(system, user, temperature, max_tokens)
+        if self.provider in ("claude-cli", "claude_cli"):
+            return await self._generate_claude_cli(system, user, temperature, max_tokens)
         return await self._generate_openai(system, user, temperature, max_tokens)
 
     async def _generate_openai(self, system: str, user: str, temperature: float, max_tokens: int) -> str:
@@ -247,6 +395,8 @@ class LLMClient:
         """
         if self.provider == "anthropic":
             return await self._generate_structured_anthropic(system, user, response_format, temperature, max_tokens)
+        if self.provider in ("claude-cli", "claude_cli"):
+            return await self._generate_structured_claude_cli(system, user, response_format, temperature, max_tokens)
         return await self._generate_structured_openai(system, user, response_format, temperature, max_tokens)
 
     async def _generate_structured_openai(
