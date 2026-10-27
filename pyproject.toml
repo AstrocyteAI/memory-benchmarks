@@ -4,8 +4,7 @@
 # clone-and-run research harness. Astrocyte's bench harness monkey-
 # patches `benchmarks.longmemeval` / `benchmarks.locomo` at import
 # time, so we consume it as an installed dependency instead of via a
-# hardcoded sys.path (see astrocyte-py Makefile `bench-runner-deps`
-# and docs/_design/m52-litellm-secrets-strategy.md sibling M53 note).
+# hardcoded sys.path (see astrocyte-py Makefile `bench-runner-deps`).
 #
 # Distribution name is `memory-benchmarks`; import name is `benchmarks`
 # (distribution != import name is normal, cf. PyYAML -> yaml).
